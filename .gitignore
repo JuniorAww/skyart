@@ -1,0 +1,7 @@
+**/*.env
+**/*.onnx
+**/__pycache__
+**/*.png
+**/*.json
+python/error_logs
+python/dataset

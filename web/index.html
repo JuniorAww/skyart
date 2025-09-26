@@ -1,0 +1,665 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>wtravel</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+</head>
+<style>
+  html, body {
+    height: 100%;
+    margin: 0;
+    background: #0b0b0b;
+    color: #eee;
+    font-family: system-ui, Arial;
+    overflow: hidden;
+  }
+
+  #ui {
+    position: absolute;
+    z-index: 6;
+    left: 12px;
+    top: 12px;
+    background: rgba(0,0,0,0.5);
+    padding: 12px;
+    border-radius: 8px;
+    min-width: 260px;
+  }
+
+  label {
+    display: block;
+    font-size: 13px;
+  }
+
+  input[type=text] {
+    width: calc(100% - 60px);
+    padding: 6px 8px;
+    border-radius: 4px;
+    border: none;
+    outline: none;
+    font-size: 14px;
+    background: #222;
+    color: #eee;
+  }
+
+  button {
+    padding: 6px 12px;
+    border-radius: 4px;
+    border: none;
+    background: #4B5563; /* gray-700 */
+    color: #eee;
+    cursor: pointer;
+    font-size: 14px;
+  }
+
+  button:hover {
+    background: #6B7280; /* lighter gray */
+  }
+
+  .row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    margin-bottom: 6px;
+  }
+
+  #canvas {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 75%;
+    height: 100%;
+    z-index: 1;
+  }
+
+  #map {
+    position: absolute;
+    top: 0;
+    right: 0;
+    width: 25%;
+    height: 100%;
+    z-index: 2;
+  }
+
+  #preloader {
+    width: 100vw;
+    height: 100vh;
+    background-color: #e5e7eb;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    position: absolute;
+    z-index: 10;
+  }
+
+  .spinner {
+    width: 40px;
+    height: 40px;
+    border: 4px solid #ccc;
+    border-top-color: #4B5563;
+    border-radius: 50%;
+    animation: spin 1s linear infinite;
+  }
+  
+  #info {
+    margin-bottom: 6px;
+  }
+
+  @keyframes spin {
+    to { transform: rotate(360deg); }
+  }
+  
+  input[type = range] {
+    width: 200px;
+  }
+</style>
+<body>
+
+<div id="ui">
+  <div id="info">Drag to look around. Wheel to zoom.</div>
+  <div id="row" class="row">
+    <input type="text" id="destination" placeholder="Write your destination">
+    <button id="goBtn">Go!</button>
+    <input id="yaw" type="range" min="-45" max="45" value="0" step="0.1"></label>
+    <input id="yaww" type="range" min="-45" max="45" value="0" step="0.1"></label>
+  </div>
+</div>
+
+<div id="canvas"></div>
+<div id="map"></div>
+
+<div id="preloader">
+  <div class="spinner"></div>
+</div>
+</body>
+
+<script type="module">
+    import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+    let next = false
+    let map // Leaflet
+    
+    // --- Renderer / Scene / Camera ---
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(window.devicePixelRatio);
+    document.getElementById("canvas").appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(70, 2, 0.1, 5000);
+    camera.position.set(0,0,0.0001);
+    camera.rotation.order = 'YXZ';
+    scene.add(camera);
+
+    const lightDir = new THREE.Vector3(0.5,0.8,0.2).normalize();
+
+    // --- placeholder 1x1 texture ---
+    const placeholderCanvas = document.createElement('canvas');
+    placeholderCanvas.width = placeholderCanvas.height = 1;
+    placeholderCanvas.getContext('2d').fillStyle = '#888';
+    placeholderCanvas.getContext('2d').fillRect(0,0,1,1);
+    const placeholderTex = new THREE.CanvasTexture(placeholderCanvas);
+
+    // --- panorama sphere ---
+    const sphereGeom = new THREE.SphereGeometry(5000, 96, 48);
+    sphereGeom.scale(-1,1,1);
+    const panoMat = new THREE.MeshBasicMaterial({ map: placeholderTex });
+    const pano = new THREE.Mesh(sphereGeom, panoMat);
+    pano.renderOrder = 0;
+    scene.add(pano);
+
+    // --- mask overlay sphere (on-top) ---
+    const maskOverlayMat = new THREE.MeshBasicMaterial({
+      map: placeholderTex,
+      transparent: true,
+      opacity: 0.6,
+      side: THREE.BackSide,
+      depthWrite: false,
+      depthTest: false
+    });
+    const maskOverlay = new THREE.Mesh(sphereGeom.clone(), maskOverlayMat);
+    maskOverlay.renderOrder = 1000;
+    scene.add(maskOverlay);
+    maskOverlay.visible = true;
+
+    let currentMaskTex = placeholderTex;
+
+    const vertexShader = `
+      varying vec3 vWorldPos;
+      varying vec3 vNormal;
+      varying vec2 vUv;
+      void main(){
+        vUv = uv;
+        vec4 w = modelMatrix * vec4(position, 1.0);
+        vWorldPos = w.xyz;
+        vNormal = mat3(normalMatrix) * normal;
+        gl_Position = projectionMatrix * viewMatrix * w;
+      }
+    `;
+    const fragmentShader = `
+      precision highp float;
+      varying vec3 vWorldPos;
+      varying vec3 vNormal;
+      varying vec2 vUv;
+
+      uniform sampler2D maskTex;
+      uniform sampler2D artTex;
+      uniform vec3 cameraPos;
+      uniform vec3 lightDir;
+      uniform float maskRot;
+      uniform vec3 targetMean;
+
+      const float PI = 3.141592653589793;
+
+      // rotate around Y axis
+      vec3 rotateY(vec3 v, float a){
+        float c = cos(a);
+        float s = sin(a);
+        return vec3(c*v.x + s*v.z, v.y, -s*v.x + c*v.z);
+      }
+
+      vec2 dirToEquirectUV(vec3 dir){
+        float u = 0.5 + atan(dir.z, dir.x) / (2.0 * PI);
+        float v = 0.5 - asin(clamp(dir.y, -1.0, 1.0)) / PI;
+        return vec2(u, v);
+      }
+      
+      void main(){
+        vec3 toFrag = normalize(vWorldPos - cameraPos);
+        // apply same horizontal rotation used by overlay so sampling matches visual overlay
+        vec3 rotated = rotateY(toFrag, maskRot);
+        vec2 uv = dirToEquirectUV(rotated);
+        uv.x = fract(uv.x);
+
+        float maskVal = texture2D(maskTex, uv).r;
+        if(maskVal < 0.01) discard;
+
+        vec3 n = normalize(vNormal);
+        float Nl = max(dot(n, normalize(lightDir)), 0.0);
+        // vec3 color = baseColor * (0.15 + 0.85 * Nl);
+        
+        vec4 tex = texture2D(artTex, vUv).rgba;
+        vec3 adjusted = mix(tex.rgb, targetMean, 0.25);
+        
+        gl_FragColor = vec4(adjusted, tex.a);
+      }
+    `;
+
+    // --- create masked material using shared mask and mask rotation uniform ---
+    const maskedMaterials = [];
+    let maskRotationRad = Math.PI; // default 180deg flip
+
+    function createMaskedMaterial(targetMean) {
+        const mat = new THREE.ShaderMaterial({
+            vertexShader,
+            fragmentShader,
+            uniforms: {
+                maskTex: { value: currentMaskTex },
+                cameraPos: { value: new THREE.Vector3() },
+                lightDir: { value: lightDir },
+                artTex: { value: artTex },
+                maskRot: { value: maskRotationRad },
+                targetMean: { value: targetMean },
+            },
+            transparent: true,
+            depthWrite: true,
+        });
+        maskedMaterials.push(mat);
+        return mat;
+    }
+
+    const objects = new THREE.Group();
+    scene.add(objects);
+
+    let isUserInteracting = false;
+    let startX = 0, startY = 0;
+    let startLon = 0, startLat = 0;
+    let lon = 0, lat = 0; 
+    const sensitivity = 0.15;
+
+    renderer.domElement.style.touchAction = 'none';
+
+    function onPointerDown(e){
+      isUserInteracting = true;
+      renderer.domElement.setPointerCapture && renderer.domElement.setPointerCapture(e.pointerId);
+      startX = e.clientX; startY = e.clientY;
+      startLon = lon; startLat = lat;
+    }
+
+    function onPointerMove(e){
+      if(!isUserInteracting) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      lon = startLon + dx * sensitivity;
+      // INVERTED vertical drag (user requested)
+      lat = startLat + dy * sensitivity;
+      lat = Math.max(-85, Math.min(85, lat));
+    }
+
+    function onPointerUp(e){
+      isUserInteracting = false;
+      renderer.domElement.releasePointerCapture && renderer.domElement.releasePointerCapture(e.pointerId);
+    }
+
+    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('pointermove', onPointerMove);
+    renderer.domElement.addEventListener('pointerup', onPointerUp);
+    renderer.domElement.addEventListener('pointercancel', onPointerUp);
+    renderer.domElement.addEventListener('mouseout', onPointerUp);
+
+    renderer.domElement.addEventListener('wheel', (e)=>{
+      e.preventDefault();
+      const dir = Math.sign(e.deltaY);
+      camera.fov = THREE.MathUtils.clamp(camera.fov + dir*2, 30, 100);
+      camera.updateProjectionMatrix();
+    }, { passive:false });
+
+    // --- UI hookups ---
+    /*const addBoxBtn = document.getElementById('addBox');
+    const toggleMaskBtn = document.getElementById('toggleMask');
+    const resetBtn = document.getElementById('resetCam');
+    const panInput = document.getElementById('panInput');
+    const maskInput = document.getElementById('maskInput');
+    const maskSlider = document.getElementById('maskSlider');
+    const maskDeg = document.getElementById('maskDeg');
+
+    addBoxBtn.addEventListener('click', ()=> addRandomBox());
+
+    toggleMaskBtn.addEventListener('click', ()=>{
+      maskOverlay.visible = !maskOverlay.visible;
+      toggleMaskBtn.classList.toggle('active', maskOverlay.visible);
+    });
+
+    // reset camera
+    resetBtn.addEventListener('click', ()=> { lon=0; lat=0; camera.fov=70; camera.updateProjectionMatrix(); });
+
+    // --- mask rotation slider ---
+    function setMaskRotationDegrees(deg){
+      maskDeg.textContent = Math.round(deg) + '°';
+      maskRotationRad = THREE.MathUtils.degToRad(deg);
+      // rotate the visual overlay sphere the same amount (so it visually matches)
+      maskOverlay.rotation.y = maskRotationRad;
+      // update shader uniforms
+      maskedMaterials.forEach(m => {
+        if(m.uniforms.maskRot) m.uniforms.maskRot.value = maskRotationRad;
+      });
+    }
+    maskSlider.addEventListener('input', (e)=> setMaskRotationDegrees(e.target.value));
+    setMaskRotationDegrees(180); // default flip horizontally*/
+
+    // --- texture loading and application ---
+    const loader = new THREE.TextureLoader();
+    loader.crossOrigin = '';
+
+    function applyPanoramaTexture(tx){
+      tx.minFilter = THREE.LinearFilter;
+      tx.magFilter = THREE.LinearFilter;
+      //tx.encoding = THREE.sRGBEncoding;
+      panoMat.map = tx;
+      panoMat.needsUpdate = true;
+    }
+
+    function applyMaskTexture(tx){
+      tx.minFilter = THREE.LinearFilter;
+      tx.magFilter = THREE.LinearFilter;
+      tx.flipY = false; // important for alignment on sphere
+      //tx.encoding = THREE.LinearEncoding;
+      currentMaskTex = tx;
+      maskOverlayMat.map = tx;
+      maskOverlayMat.needsUpdate = true;
+      // update all existing masked materials to point to the new mask
+      /*maskedMaterials.forEach(m => {
+        if(m.uniforms && m.uniforms.maskTex) m.uniforms.maskTex.value = currentMaskTex;
+      });*/
+      maskTex = currentMaskTex
+    }
+
+    function applyArtTexture(texture) {
+      texture.minFilter = THREE.NearestFilter; // для пиксельного стиля
+      texture.magFilter = THREE.NearestFilter;
+      texture.generateMipmaps = false;
+      texture.colorSpace = THREE.SRGBColorSpace;
+      texture.needsUpdate = true
+      texture.wrapS = texture.wrapT = THREE.RepeatWrapping; // можно повторять
+      texture.repeat.set(1, 1);
+      artTex = texture
+    }
+
+    // file inputs
+    /*panInput.addEventListener('change', (ev)=>{
+      const f = ev.target.files[0];
+      if(!f) return;
+      const url = URL.createObjectURL(f);
+      loader.load(url, (tx)=>{
+        applyPanoramaTexture(tx);
+        URL.revokeObjectURL(url);
+      });
+    });
+
+    maskInput.addEventListener('change', (ev)=>{
+      const f = ev.target.files[0];
+      if(!f) return;
+      const url = URL.createObjectURL(f);
+      loader.load(url, (tx)=>{
+        applyMaskTexture(tx);
+        URL.revokeObjectURL(url);
+      });
+    });*/
+
+    const token =  ""
+
+    let maskTex
+    let artTex
+
+    const init = async(bbox_) => {
+        
+        try {
+            let imageKey
+            // TODO server endpoint for this
+            // TODO handling all requests through proxy (to hide access_token, maybe there are going to be multiple)
+            //const bbox = `${rlat-0.01},${rlng-0.01},${rlat+0.01},${rlng+0.01}`;
+            const bbox = `${bbox_[2]},${bbox_[0]},${bbox_[3]},${bbox_[1]}`
+            let response = await fetch(`https://graph.mapillary.com/images?access_token=${token}&bbox=${bbox}&limit=1&is_pano=true`)
+            const data = await response.json()
+            
+            console.log('API Response:', data);
+
+            if (data.data && data.data.length > 0) {
+                imageKey = data.data[0].id;
+                console.log(data.data)
+                console.log('Image Key:', imageKey);
+            } else {
+                console.error('No images found near the coordinates.');
+                throw 'err'
+            }
+
+            const { panorama, art, mask, lat, lng, rotation, shift } = await getTexturesByImageId(imageKey)
+            
+            const panoUrl = panorama
+            await loader.load(panoUrl, tx => applyPanoramaTexture(tx), undefined, ()=>{/*ignore*/});
+            await loader.load(mask, tx => applyMaskTexture(tx), undefined, ()=>{/*ignore*/});
+            const at = await loader.load(art)
+            await applyArtTexture(at)
+            
+             const yaw = document.getElementById("yaw")
+            yaw.addEventListener('input', () => {
+            const angle = THREE.MathUtils.degToRad(parseFloat(yaw.value))
+                pano.rotation.z = angle
+                console.log('z', angle)
+            })
+            const yaww = document.getElementById("yaww")
+            yaww.addEventListener('input', () => {
+            const angle = THREE.MathUtils.degToRad(parseFloat(yaww.value))
+                pano.rotation.x = angle
+                console.log('x', angle)
+            })
+            
+            const targetMean = await getPanoTargetMean(panoUrl)
+            
+            const geom = new THREE.PlaneGeometry(3000, 3000, 100, 100)
+            const circle = true
+            if(circle) {
+                const position = geom.attributes.position;
+                for (let i = 0; i < position.count; i++) {
+                    const x = position.getX(i);
+                    const y = position.getY(i);
+                    const z = position.getZ(i);
+
+                    // радиус из центра
+                    const r = Math.sqrt(x * x + y * y);
+                    const maxR = 500; // половина размера плоскости
+                    const factor = 1 - r / maxR; // чем дальше от центра, тем ниже подъем
+                    position.setZ(i, z + Math.pow(factor, 2) * 100);
+                }
+                position.needsUpdate = true;
+            }
+            const mat = createMaskedMaterial(targetMean)
+            const skyMesh = new THREE.Mesh(geom, mat)
+            skyMesh.position.set(0, 300, 0)
+            skyMesh.rotation.x += Math.PI / 2
+            
+            /*if(roll && pitch) {
+                const _roll = roll * Math.PI / 180;
+                const _pitch = pitch * Math.PI / 180;
+                skyMesh.rotation.z += _roll;
+                skyMesh.rotation.x += _pitch;
+                console.log(_roll, _pitch)
+            }*/
+            resetGroup()
+            objects.add(skyMesh)
+            
+            if(!map) {
+                map = L.map('map')
+                L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                    maxZoom: 18,
+                }).addTo(map);
+            }
+            
+            map.setView([lat, lng], 18);
+        } catch (e) {
+            alert(e)
+        } finally {
+            document.getElementById("preloader").style.display = 'none'
+            loading = false;
+            initialized = true
+        }
+    }
+
+    let loading = false
+    let initialized = false
+
+    const handleInput = (text) => {
+        if(loading) return;
+        loading = true;
+        document.getElementById("preloader").style.display = 'flex'
+        fetch('https://nominatim.openstreetmap.org/search?format=json&q=' + text)
+        .then(res => res.json())
+        .then(data => {
+            //const { lat, lon } = data[0]
+            //console.log(lat, lon)
+            console.log(data)
+            init(data[0].boundingbox)
+        });
+    }
+
+    document.getElementById('goBtn').addEventListener('click', () => {
+        console.log('click')
+        const dest = document.getElementById('destination').value
+        handleInput(dest)
+    })
+
+    async function getTexturesByImageId(imageKey) {
+      const ws_response = await new Promise(resolve => {
+          //imageKey = 2625630327737525
+          const ws = new WebSocket('ws://localhost:3000/load?mlyId=' + imageKey);
+          const received = {}
+          
+          ws.onopen = () => {
+              console.log('Connected to server');
+          };
+          
+          ws.onmessage = event => {
+              const data = JSON.parse(event.data);
+              console.log(data)
+              if(data.type === 'coordinates') {
+                  received.coordinates = [ data.lat, data.lng ]
+                  received.rotation = data.rotation
+              }
+              else if(data.type === 'art') {
+                  received.art = data.uri
+                  received.shift = data.shift
+              }
+              else if(data.type === 'mask') {
+                  received.mask = data.uri
+              }
+              else {
+                  // TODO better response handling
+                  // TODO load textures here
+                  received[data.type] = data.uri
+              }
+          };
+          
+          ws.onclose = () => {
+              console.log('Disconnected');
+            resolve(received)
+          }
+      })
+      
+      console.log(ws_response)
+      
+      const { art, panorama, mask, coordinates, shift, rotation } = ws_response
+      const [ lat, lng ] = coordinates
+      
+      return {
+         panorama, art, mask, lat, lng, shift, rotation
+      }
+    }
+    
+    const resetGroup = () => {
+        while (objects.children.length > 0) {
+            const child = objects.children[0];
+
+            // Если объект — Mesh, освобождаем геометрию и материал
+            if (child.geometry) child.geometry.dispose();
+            if (child.material) {
+                if (Array.isArray(child.material)) {
+                    child.material.forEach(mat => mat.dispose());
+                } else {
+                    child.material.dispose();
+                }
+            }
+
+            objects.remove(child);
+        }
+    }
+
+    const getPanoTargetMean = src => {
+        return new Promise(r => {
+            const img = new Image();
+            img.src = src;
+            img.crossOrigin = "anonymous";
+            console.log(src)
+            img.onload = () => {
+                const canvas = document.createElement('canvas');
+                canvas.width = img.width;
+                canvas.height = img.height;
+                const ctx = canvas.getContext('2d');
+                ctx.drawImage(img, 0, 0);
+                
+                const data = ctx.getImageData(0, 0, canvas.width, canvas.height / 3).data;
+
+                let rSum = 0, gSum = 0, bSum = 0, count = 0;
+                for (let i = 0; i < data.length; i += 8) {
+                    const alpha = data[i + 3] / 255;
+                    if (alpha > 0) {
+                        rSum += data[i];
+                        gSum += data[i + 1];
+                        bSum += data[i + 2];
+                        count++;
+                    }
+                }
+
+                const targetMean = [
+                    rSum / count / 255, // нормализуем к 0..1
+                    gSum / count / 255,
+                    bSum / count / 255
+                ];
+
+                console.log('targetMean', targetMean);
+                r(targetMean)
+            }
+        })
+    }
+    
+    function resize(){
+      const w = window.innerWidth, h = window.innerHeight;
+      renderer.setSize(w,h);
+      camera.aspect = w/h; camera.updateProjectionMatrix();
+    }
+    
+    window.addEventListener('resize', resize);
+    resize();
+    
+    function animate(){
+      requestAnimationFrame(animate);
+
+      camera.rotation.order = 'YXZ';
+      camera.rotation.x = THREE.MathUtils.degToRad(lat);
+      camera.rotation.y = THREE.MathUtils.degToRad(lon);
+
+      // update cameraPos uniform for masked materials
+      const camPos = camera.getWorldPosition(new THREE.Vector3());
+      maskedMaterials.forEach(m => {
+        if(m.uniforms.cameraPos) m.uniforms.cameraPos.value.copy(camPos);
+        if(m.uniforms.lightDir) m.uniforms.lightDir.value.copy(lightDir);
+        // ensure maskTex and maskRot are synchronized (useful after slider changes or mask load)
+        if(m.uniforms.maskTex) m.uniforms.maskTex.value = currentMaskTex;
+        if(m.uniforms.maskRot) m.uniforms.maskRot.value = maskRotationRad;
+      });
+
+      renderer.render(scene, camera);
+    }
+    animate();
+
+</script>
+</html>
+

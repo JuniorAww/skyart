@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mapillary + Leaflet + Three.js Voxels</title>
+
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="https://unpkg.com/mapillary-js/dist/mapillary.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <style>
+    body, html { margin: 0; height: 100%; }
+    #container { width: 100%; height: 100%; position: relative; }
+    #viewer { position: absolute; top: 0; left: 0; width: 61.8%; height: 100%; }
+    #map { position: absolute; right: 0; width: 38.2%; height: 100%; }
+  </style>
+</head>
+<body>
+  <div id="container">
+    <div id="viewer"></div>
+    <div id="map"></div>
+  </div>
+
+  <script type="module">
+    import { Viewer, RenderPass, geodeticToEnu } from 'https://unpkg.com/mapillary-js@4.1.0/dist/mapillary.module.js';
+    import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+
+    function geoToPosition(index, geoPosition, reference) {
+      console.log(geoPosition, reference)
+      const enu = geodeticToEnu(
+        geoPosition.lng,
+        geoPosition.lat,
+        geoPosition.alt[index],
+        reference.lng,
+        reference.lat,
+        reference.alt
+      );
+      return enu;
+    }
+    
+    function makeVoxelPlaneMesh(panoUrl, artUrl, maskUrl) {
+const loader = new THREE.TextureLoader();
+console.log(panoUrl)
+const tx = loader.load(maskUrl);
+const tx2 = loader.load(panoUrl);
+console.log('setting up')
+const sphereGeom = new THREE.SphereGeometry(100, 96, 48);
+sphereGeom.scale(-1,1,1);
+
+const placeholderCanvas = document.createElement('canvas');
+placeholderCanvas.width = placeholderCanvas.height = 1;
+placeholderCanvas.getContext('2d').fillStyle = '#888';
+placeholderCanvas.getContext('2d').fillRect(0,0,1,1);
+const placeholderTex = new THREE.CanvasTexture(placeholderCanvas);
+
+const AllMeshs = []
+
+const panoMat = new THREE.MeshBasicMaterial({ map: placeholderTex });
+const pano = new THREE.Mesh(sphereGeom, panoMat);
+pano.renderOrder = 0;
+AllMeshs.push(pano)
+
+
+const maskOverlayMat = new THREE.MeshBasicMaterial({
+  map: placeholderTex,
+  transparent: true,
+  opacity: 0.6,
+  side: THREE.BackSide,
+  depthWrite: false,
+  depthTest: false
+});
+const maskOverlay = new THREE.Mesh(sphereGeom.clone(), maskOverlayMat);
+maskOverlay.renderOrder = 1000;
+AllMeshs.push(maskOverlay);
+maskOverlay.visible = true;
+
+let currentMaskTex = placeholderTex;
+
+
+
+const vertexShader = `
+  varying vec3 vWorldPos;
+  varying vec3 vNormal;
+  void main(){
+    vec4 w = modelMatrix * vec4(position, 1.0);
+    vWorldPos = w.xyz;
+    vNormal = mat3(normalMatrix) * normal;
+    gl_Position = projectionMatrix * viewMatrix * w;
+  }
+`;
+const fragmentShader = `
+  precision highp float;
+  varying vec3 vWorldPos;
+  varying vec3 vNormal;
+
+  uniform sampler2D maskTex;
+  uniform vec3 cameraPos;
+  uniform vec3 lightDir;
+  uniform vec3 baseColor;
+  uniform float maskRot; // radians
+
+  const float PI = 3.141592653589793;
+
+  // rotate around Y axis
+  vec3 rotateY(vec3 v, float a){
+    float c = cos(a);
+    float s = sin(a);
+    return vec3(c*v.x + s*v.z, v.y, -s*v.x + c*v.z);
+  }
+
+  vec2 dirToEquirectUV(vec3 dir){
+    float u = 0.5 + atan(dir.z, dir.x) / (2.0 * PI);
+    float v = 0.5 - asin(clamp(dir.y, -1.0, 1.0)) / PI;
+    return vec2(u, v);
+  }
+
+  void main(){
+    vec3 toFrag = normalize(vWorldPos - cameraPos);
+    // apply same horizontal rotation used by overlay so sampling matches visual overlay
+    vec3 rotated = rotateY(toFrag, maskRot);
+    vec2 uv = dirToEquirectUV(rotated);
+    uv.x = fract(uv.x);
+
+    float maskVal = texture2D(maskTex, uv).r;
+    if(maskVal < 0.5) discard;
+
+    vec3 n = normalize(vNormal);
+    float Nl = max(dot(n, normalize(lightDir)), 0.0);
+    vec3 color = baseColor * (0.15 + 0.85 * Nl);
+    gl_FragColor = vec4(color, 1.0);
+  }
+`;
+
+// --- create masked material using shared mask and mask rotation uniform ---
+const maskedMaterials = [];
+let maskRotationRad = Math.PI; // default 180deg flip
+
+const lightDir = new THREE.Vector3(0.5,0.8,0.2).normalize();
+
+function createMaskedMaterial(colorHex = 0xffaa00){
+  const mat = new THREE.ShaderMaterial({
+    vertexShader,
+    fragmentShader,
+    uniforms: {
+      maskTex: { value: currentMaskTex },
+      cameraPos: { value: new THREE.Vector3() },
+      lightDir: { value: lightDir },
+      baseColor: { value: new THREE.Color(colorHex) },
+      maskRot: { value: maskRotationRad }
+    },
+    transparent: false,
+    depthWrite: true,
+  });
+  maskedMaterials.push(mat);
+
+  return mat;
+}
+
+// --- objects group ---
+const objects = new THREE.Group();
+AllMeshs.push(objects);
+
+function addRandomBox(){
+  const size = 8 + Math.random() * 40;
+  const geom = new THREE.BoxGeometry(size,size,size);
+  const mat = createMaskedMaterial( new THREE.Color().setHSL(Math.random(), 0.7, 0.5).getHex() );
+  const mesh = new THREE.Mesh(geom, mat);
+
+  // spawn at a visible radius (avoid very near to center)
+  const r = 30;
+  const theta = Math.random()*Math.PI*2;
+  const phi = (Math.random()*Math.PI) - Math.PI*0.5;
+  mesh.position.set(Math.cos(theta)*Math.cos(phi)*r, Math.sin(phi)*r, Math.sin(theta)*Math.cos(phi)*r);
+  objects.add(mesh);
+}
+for(let i=0;i<36;i++) addRandomBox();
+  console.log(AllMeshs)
+
+
+
+tx.minFilter = THREE.LinearFilter;
+tx.magFilter = THREE.LinearFilter;
+tx.flipY = true; // important for alignment on sphere
+tx.encoding = THREE.LinearEncoding;
+currentMaskTex = tx;
+maskOverlayMat.map = tx;
+maskOverlayMat.needsUpdate = true;
+// update all existing masked materials to point to the new mask
+maskedMaterials.forEach(m => {
+  if(m.uniforms && m.uniforms.maskTex) m.uniforms.maskTex.value = currentMaskTex;
+});
+
+tx2.minFilter = THREE.LinearFilter;
+tx2.magFilter = THREE.LinearFilter;
+tx2.encoding = THREE.sRGBEncoding;
+tx2.wrapS = tx2.wrapT = THREE.RepeatWrapping;
+panoMat.map = tx2;
+panoMat.needsUpdate = true;
+
+// Rotate around X to lay the panorama horizontally
+pano.rotation.x = Math.PI / 2;
+
+
+  return AllMeshs;
+    }
+
+    class ThreeVoxelRenderer {
+      constructor(voxel) {
+        this.id = 'three-voxel-renderer';
+        this.renderPass = RenderPass.Overlay;
+        this.voxel = voxel;
+      }
+
+      onAdd(viewer, reference, context) {
+        this.voxel.meshs.forEach((x,i) => {
+            x.position.fromArray(geoToPosition(i, this.voxel.geoPosition, reference))
+        });
+        
+        //console.log("Stencil support:", renderer.capabilities.stencil);
+        
+        const canvas = viewer.getCanvas();
+        this.renderer = new THREE.WebGLRenderer({ canvas, context, antialias: true });
+        this.renderer.autoClear = false;
+        this.camera = new THREE.Camera();
+        this.camera.matrixAutoUpdate = false;
+
+        this.scene = new THREE.Scene();
+        this.voxel.meshs.forEach(x => this.scene.add(x))
+      }
+
+      onReference(viewer, reference) {
+        this.voxel.meshs.forEach((x,i) => {
+            x.position.fromArray(geoToPosition(i, this.voxel.geoPosition, reference))
+        });
+      }
+
+      onRemove(_viewer, _context) {
+        this.voxel.meshs.forEach(x => x.geometry.dispose());
+        if (Array.isArray(this.voxel.mesh.material)) {
+          this.voxel.meshs.forEach(x => x.material.forEach(m => m.dispose()));
+        } else {
+          this.voxel.meshs.forEach(x => x.material.dispose());
+        }
+        this.renderer.dispose();
+      }
+
+      render(context, viewMatrix, projectionMatrix) {
+        const { camera, scene, renderer } = this;
+        
+        camera.matrix.fromArray(viewMatrix).invert();
+        camera.updateMatrixWorld(true);
+        camera.projectionMatrix.fromArray(projectionMatrix);
+        
+        renderer.resetState()
+        renderer.render(this.scene, camera)
+      }
+    }
+
+    let viewer;
+    let map;
+    
+    async function getTexturesByImageId(imageKey) {
+      const ws_response = await new Promise(resolve => {
+          const ws = new WebSocket('ws://localhost:3000/load?mlyId=' + imageKey);
+          const received = {}
+          
+          ws.onopen = () => {
+              console.log('Connected to server');
+          };
+          
+          ws.onmessage = event => {
+              const data = JSON.parse(event.data);
+              console.log(data)
+              if(data.type === 'coordinates') {
+                  received.coordinates = [ data.lat, data.lng ]
+              }
+              else {
+                  // TODO better response handling
+                  // TODO load textures here
+                  received[data.type] = 'images/' + data.uri
+              }
+          };
+          
+          ws.onclose = () => {
+              console.log('Disconnected');
+            resolve(received)
+          }
+      })
+      
+      console.log(ws_response)
+      
+      const { art, panorama, mask, coordinates } = ws_response
+      const [ lat, lng ] = coordinates
+      
+      return {
+         panorama, art, mask, lat, lng
+      }
+    }
+    
+
+    export async function init(opts) {
+      const { accessToken, container, baseUrl } = opts;
+      
+      let rlng = -25.28268614514251
+      let rlat = -57.630922858385
+      
+      let imageKey
+      // TODO server endpoint for this
+      // TODO handling all requests through proxy (to hide access_token, maybe there are going to be multiple)
+      const bbox = `${rlat-0.01},${rlng-0.01},${rlat+0.01},${rlng+0.01}`;
+      
+      let response = await fetch(`https://graph.mapillary.com/images?access_token=${accessToken}&bbox=${bbox}&limit=1&is_pano=true`)
+      const data = await response.json()
+      
+      console.log('API Response:', data);
+      
+      if (data.data && data.data.length > 0) {
+          imageKey = data.data[0].id;
+          console.log('Image Key:', imageKey);
+      } else {
+          console.error('No images found near the coordinates.');
+          throw 'err'
+      }
+      
+      const { panorama, art, mask, lat, lng } = await getTexturesByImageId(imageKey)
+      
+      console.log(art, mask)
+      
+      viewer = new Viewer({
+          accessToken,
+          component: { cover: false },
+          container: document.getElementById('viewer')
+      });
+      
+      viewer.on('image', (event) => {
+          console.log('Current image ID:', event.image.id);
+      });
+
+      const voxel = {
+          geoPosition: { lat, lng, alt: [0, 50] },
+          meshs: makeVoxelPlaneMesh(baseUrl + panorama, baseUrl + art, baseUrl + mask)
+      };
+      
+      const voxelRenderer = new ThreeVoxelRenderer(voxel);
+      viewer.addCustomRenderer(voxelRenderer);
+      console.log(viewer)
+      
+      viewer.moveTo(imageKey).catch(console.error);
+
+      // Leaflet map
+      map = L.map('map').setView([voxel.geoPosition.lat, voxel.geoPosition.lng], 20);
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '© OpenStreetMap contributors'
+      }).addTo(map);
+
+      // привязка камеры к центру карты
+      viewer.on('position', async () => {
+        const lngLat = await viewer.getPosition();
+        map.setView([lngLat.lat, lngLat.lng]);
+      });
+      
+      viewer.on('pov', async () => {
+        const pov = await viewer.getPointOfView();
+        map.setBearing?.(pov.bearing); // TODO leaflet rotation (via plugin)
+      });
+    }
+    
+    export function dispose() {
+      if (viewer) viewer.remove();
+      if (map) map.remove();
+    }
+    
+    init({
+      accessToken: "",
+      container: document.getElementById('container'),
+      baseUrl: 'http://localhost:3000/'
+    });
+
+  </script>
+</body>
+</html>
+
